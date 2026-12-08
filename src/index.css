@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --cadify-bg: #F5F5F6;
+    --cadify-surface: #FFFFFF;
+    --cadify-cream: #E8D5B7;
+    --cadify-cream-hover: #DEC39B;
+    --cadify-cream-soft: #F7EFE2;
+    --cadify-cream-accent: #B08B57;
+    --cadify-cream-ink: #2A2118;
+    --cadify-border: #ECEEF2;
+    --cadify-input: #F3F4F6;
+    --cadify-ink: #18181B;
+    --cadify-muted: #71717A;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--cadify-bg);
+    color: var(--cadify-ink);
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.font-mono-cad {
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle clean scrollbar for sidebars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.22);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.4);
+}

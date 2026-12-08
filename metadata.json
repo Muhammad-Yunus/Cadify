@@ -1,0 +1,6 @@
+{
+  "name": "Nestify",
+  "description": "Production 2D CAD software for architectural floorplans and electronics enclosures with real STEP/DXF import & export, AI vision projection from sketches or photos, precision dimension Q&A, PostgreSQL + Drizzle ORM, and RustFS storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
