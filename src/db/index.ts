@@ -77,23 +77,33 @@ function createDbInstance(): { db: AppDb; driver: 'pg' | 'pglite' } {
     };
   }
 
+  const dbHost = process.env.DB_HOST || process.env.SQL_HOST;
+  const dbPort = Number(process.env.DB_PORT || 5432);
+  const dbName = process.env.DB_NAME || process.env.SQL_DB_NAME;
+  const dbUser = process.env.DB_USER || process.env.SQL_USER;
+  const dbPassword = process.env.DB_PASSWORD ?? process.env.SQL_PASSWORD;
+  const dbSsl = process.env.DB_SSL === 'true';
+
   const hasExternalPg =
     Boolean(process.env.DATABASE_URL) ||
-    Boolean(process.env.SQL_HOST && process.env.SQL_USER && process.env.SQL_DB_NAME);
+    Boolean(dbHost && dbUser && dbName);
 
   if (hasExternalPg) {
     if (!global._postgresPool) {
       global._postgresPool = process.env.DATABASE_URL
         ? new Pool({
             connectionString: process.env.DATABASE_URL,
+            ssl: dbSsl ? { rejectUnauthorized: false } : undefined,
             max: 10,
             connectionTimeoutMillis: 15000,
           })
         : new Pool({
-            host: process.env.SQL_HOST,
-            user: process.env.SQL_USER,
-            password: process.env.SQL_PASSWORD,
-            database: process.env.SQL_DB_NAME,
+            host: dbHost,
+            port: Number.isFinite(dbPort) ? dbPort : 5432,
+            user: dbUser,
+            password: dbPassword,
+            database: dbName,
+            ssl: dbSsl ? { rejectUnauthorized: false } : undefined,
             max: 10,
             connectionTimeoutMillis: 15000,
           });
@@ -109,8 +119,30 @@ function createDbInstance(): { db: AppDb; driver: 'pg' | 'pglite' } {
 
   const pgDataDir = path.resolve(process.cwd(), 'data', 'pgdata');
   fs.mkdirSync(pgDataDir, { recursive: true });
+  const stalePidFile = path.join(pgDataDir, 'postmaster.pid');
+  if (fs.existsSync(stalePidFile)) {
+    try {
+      fs.unlinkSync(stalePidFile);
+    } catch {
+      // ignore
+    }
+  }
+
   if (!global._pgliteClient) {
-    global._pgliteClient = new PGlite(pgDataDir);
+    try {
+      global._pgliteClient = new PGlite(pgDataDir);
+    } catch (err) {
+      console.warn('[Cadify DB] PGlite directory corrupted after unclean shutdown, recreating:', err);
+      fs.rmSync(pgDataDir, { recursive: true, force: true });
+      fs.mkdirSync(pgDataDir, { recursive: true });
+      global._pgliteClient = new PGlite(pgDataDir);
+    }
+
+    const closePglite = () => {
+      global._pgliteClient?.close().catch(() => {});
+    };
+    process.once('SIGTERM', closePglite);
+    process.once('SIGINT', closePglite);
   }
   global._cadifyDb = drizzlePglite(global._pgliteClient, { schema }) as unknown as AppDb;
   return { db: global._cadifyDb, driver: 'pglite' };

@@ -162,9 +162,10 @@ flowchart TB
    - **Export**: Serializes live `CadDocument` trees into valid AutoCAD R2000 DXF, ISO 10303-21 STEP AP214, standard/blueprint layered SVG, and client-rasterized `1600×1100` PNG archives.
 3. **AI Vision & Agentic CAD Copilot (`src/lib/geminiCad.ts`)**:
    - **Image-to-2D Projection**: Sends uploaded hand sketches or product photos + known user dimensions (`width`, `depth`, `height`, `wallThickness`) to Gemini multimodal structured JSON output, returning calibrated `CadEntity` geometry and follow-up `AiQuestion[]` prompts for incomplete specs.
-   - **Agentic Editing**: Executes multi-turn `@google/genai` function calls (`add_cad_entity`, `update_cad_entity`, `delete_cad_entity`, `set_overall_dimensions`, `ask_clarifying_questions`) directly against the active project document.
+   - **Agentic Editing**: Executes multi-turn `@google/genai` function calls (`add_cad_entities`, `update_cad_entity`, `delete_cad_entity`, `set_overall_dimensions`, `ask_clarification_questions`) directly against the active project document.
+   - **OpenAI-Compatible Fallback**: Automatically fails over to any OpenAI-compatible `/chat/completions` endpoint (`AI_BASE_URL`, `AI_SECRET`, `AI_MODEL`) with full multimodal vision and tool-calling parity if Gemini is unavailable or rate-limited.
 4. **PostgreSQL + RustFS Persistence (`src/db/*`, `src/lib/rustfs.ts`)**:
-   - **Database**: Uses `node-postgres` (`pg.Pool`) when `DATABASE_URL` or `SQL_*` variables are configured, or falls back seamlessly to persistent embedded `@electric-sql/pglite` (`./data/pgdata`).
+   - **Database**: Connects via `node-postgres` (`pg.Pool`) using split credentials (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_SSL`) or `DATABASE_URL`, and falls back seamlessly to persistent embedded `@electric-sql/pglite` (`./data/pgdata`) when external DB credentials are omitted.
    - **Object Storage**: Streams all uploaded CAD inputs, reference images, and generated exports to RustFS via S3-compatible `@aws-sdk/client-s3` (`forcePathStyle: true`), with a path-traversal-safe local object store fallback (`./data/rustfs-objects`) when RustFS credentials are omitted.
 
 ---
@@ -176,7 +177,7 @@ flowchart TB
 | **Frontend** | React 19, TypeScript 7, Tailwind CSS v4, Lucide Icons, Motion | Vector CAD workspace, inspector panels, modals, responsive UI |
 | **Build & Bundling** | Vite 8, `@tailwindcss/vite`, `tsx`, `esbuild` | Fast SPA bundling & TypeScript server execution |
 | **Backend API** | Node.js, Express 4, Multer, Cookie-Parser | REST endpoints, multipart CAD/image ingestion, Vite middleware |
-| **AI & Vision** | `@google/genai` (`gemini-4-hydrogen`) | Multimodal sketch/photo projection, function calling, Q&A calibration |
+| **AI & Vision** | `@google/genai` (`gemini-4-hydrogen`) + OpenAI-Compatible Fallback | Multimodal sketch/photo projection, tool calling, Q&A calibration, automatic failover (`AI_BASE_URL`) |
 | **Database & ORM** | PostgreSQL (`pg`), `@electric-sql/pglite`, Drizzle ORM, Drizzle Kit | Relational user/project/snapshot/message/file metadata persistence |
 | **Object Storage** | RustFS (`@aws-sdk/client-s3`) | S3-compatible storage for `.step`, `.dxf`, `.svg`, `.png`, and reference images |
 | **CAD Formats** | ISO 10303-21 STEP, AutoCAD DXF R2000, SVG, PNG | Bi-directional engineering CAD exchange & visual deliverables |
@@ -190,7 +191,7 @@ flowchart TB
 - **Node.js** `>= 20.x`
 - **npm** (or `bun` / `pnpm`)
 - Optional for external infrastructure: **PostgreSQL 15+** and a **RustFS** S3-compatible endpoint
-- **Gemini API Key** (`GEMINI_API_KEY`) for AI Vision projection and Agentic CAD Copilot
+- **Gemini API Key** (`GEMINI_API_KEY`) and/or an **OpenAI-Compatible Endpoint** (`AI_BASE_URL`, `AI_SECRET`, `AI_MODEL`) for AI Vision projection and Agentic CAD Copilot
 
 ### 2. Configure Environment
 
@@ -203,11 +204,23 @@ cp .env.example .env
 Key environment variables:
 
 ```env
+# Primary AI provider
 GEMINI_API_KEY="your_gemini_api_key"
+
+# OpenAI-Compatible Fallback (auto-used when Gemini is unavailable)
+AI_BASE_URL="https://api.openai.com/v1"
+AI_SECRET="your_openai_compatible_api_key"
+AI_MODEL="gpt-4o"
+
 APP_URL="http://localhost:3000"
 
-# External PostgreSQL (leave empty to use persistent local PGlite in ./data/pgdata)
-DATABASE_URL="postgresql://postgres:password@localhost:5432/cadify"
+# External PostgreSQL (leave DB_HOST empty to use persistent PGlite in ./data/pgdata)
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=cadify
+DB_USER=postgres
+DB_PASSWORD=your_db_password
+DB_SSL=false
 
 # RustFS S3-Compatible Storage (leave empty to use ./data/rustfs-objects)
 RUSTFS_ENDPOINT="http://127.0.0.1:9000"
@@ -257,9 +270,9 @@ Cadify runs as a unified full-stack Node.js service on port **3000** (`server.ts
 1. Build the production frontend bundle (`npm run build`).
 2. Set production secrets in your hosting environment:
    - `NODE_ENV=production`
-   - `GEMINI_API_KEY`
+   - `GEMINI_API_KEY` (primary) and optionally `AI_BASE_URL`, `AI_SECRET`, `AI_MODEL` (OpenAI-compatible fallback)
    - `SESSION_SECRET` (strong 32+ byte random secret)
-   - `DATABASE_URL` pointing to managed PostgreSQL (e.g. Cloud SQL / RDS / Neon)
+   - `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_SSL` pointing to managed PostgreSQL (e.g. Cloud SQL / RDS / Neon)
    - `RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`, `RUSTFS_BUCKET`, `RUSTFS_REGION` pointing to your RustFS cluster
    - `APP_URL` set to your public HTTPS domain (required for CORS/origin checks and secure cookies)
 3. Start the server with:
@@ -298,8 +311,16 @@ services:
       PORT: 3000
       APP_URL: https://cadify.yourdomain.com
       GEMINI_API_KEY: ${GEMINI_API_KEY}
+      AI_BASE_URL: ${AI_BASE_URL}
+      AI_SECRET: ${AI_SECRET}
+      AI_MODEL: ${AI_MODEL}
       SESSION_SECRET: ${SESSION_SECRET}
-      DATABASE_URL: postgresql://cadify:cadify_secret_password@postgres:5432/cadify
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: cadify
+      DB_USER: cadify
+      DB_PASSWORD: cadify_secret_password
+      DB_SSL: "false"
       RUSTFS_ENDPOINT: http://rustfs:9000
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY}

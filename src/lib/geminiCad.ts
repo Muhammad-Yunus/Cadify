@@ -1,4 +1,4 @@
-import { FunctionDeclaration, GoogleGenAI, Type } from '@google/genai';
+import { FunctionDeclaration, GoogleGenAI, Schema, Type } from '@google/genai';
 import type {
   AiQuestion,
   CadDocument,
@@ -8,9 +8,14 @@ import type {
   ToolActionSummary,
 } from '../types/cad.ts';
 
+function isGeminiConfigured(): boolean {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  return Boolean(key && key !== 'MY_GEMINI_API_KEY');
+}
+
 function getGeminiClient(): GoogleGenAI {
-  if (!process.env.GEMINI_API_KEY) {
-    throw new Error('GEMINI_API_KEY is not configured in Settings > Secrets.');
+  if (!isGeminiConfigured()) {
+    throw new Error('GEMINI_API_KEY is not configured.');
   }
   return new GoogleGenAI({
     apiKey: process.env.GEMINI_API_KEY,
@@ -21,6 +26,148 @@ function getGeminiClient(): GoogleGenAI {
     },
   });
 }
+
+function isOpenAiFallbackConfigured(): boolean {
+  return Boolean(process.env.AI_BASE_URL?.trim() && process.env.AI_SECRET?.trim());
+}
+
+function resolveOpenAiEndpoint(baseUrl: string): string {
+  const normalized = baseUrl.trim().replace(/\/+$/, '');
+  if (normalized.endsWith('/chat/completions')) {
+    return normalized;
+  }
+  return `${normalized}/chat/completions`;
+}
+
+function getOpenAiConfig() {
+  const baseUrl = process.env.AI_BASE_URL?.trim() || '';
+  const apiKey = process.env.AI_SECRET?.trim() || '';
+  const model = process.env.AI_MODEL?.trim() || 'gpt-4o';
+  if (!baseUrl || !apiKey) {
+    throw new Error('OpenAI-compatible fallback (AI_BASE_URL, AI_SECRET, AI_MODEL) is not configured.');
+  }
+  return {
+    endpoint: resolveOpenAiEndpoint(baseUrl),
+    apiKey,
+    model,
+  };
+}
+
+function extractJsonObject(raw: string): Record<string, unknown> {
+  const trimmed = raw.trim();
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  return JSON.parse(candidate) as Record<string, unknown>;
+}
+
+function convertGeminiSchemaToJsonSchema(schema?: Schema): Record<string, unknown> {
+  if (!schema) {
+    return { type: 'object', properties: {} };
+  }
+
+  const typeMap: Record<string, string> = {
+    OBJECT: 'object',
+    ARRAY: 'array',
+    STRING: 'string',
+    NUMBER: 'number',
+    INTEGER: 'integer',
+    BOOLEAN: 'boolean',
+    NULL: 'null',
+  };
+
+  const out: Record<string, unknown> = {};
+  if (schema.type) {
+    out.type = typeMap[String(schema.type).toUpperCase()] || String(schema.type).toLowerCase();
+  }
+  if (schema.description) {
+    out.description = schema.description;
+  }
+  if (schema.properties) {
+    const props: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(schema.properties)) {
+      props[k] = convertGeminiSchemaToJsonSchema(v);
+    }
+    out.properties = props;
+  }
+  if (schema.items) {
+    out.items = convertGeminiSchemaToJsonSchema(schema.items);
+  }
+  if (Array.isArray(schema.required) && schema.required.length > 0) {
+    out.required = schema.required;
+  }
+  return out;
+}
+
+interface OpenAiToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+interface OpenAiChatResponse {
+  choices?: Array<{
+    message?: {
+      role?: string;
+      content?: string | null;
+      tool_calls?: OpenAiToolCall[];
+    };
+  }>;
+  error?: {
+    message?: string;
+  };
+}
+
+async function callOpenAiChatCompletions(payload: Record<string, unknown>): Promise<OpenAiChatResponse> {
+  const { endpoint, apiKey, model } = getOpenAiConfig();
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      ...payload,
+    }),
+    signal: AbortSignal.timeout(60000),
+  });
+
+  const text = await res.text();
+  let json: OpenAiChatResponse = {};
+  try {
+    json = JSON.parse(text) as OpenAiChatResponse;
+  } catch {
+    throw new Error(`OpenAI-compatible endpoint returned non-JSON (${res.status}): ${text.slice(0, 240)}`);
+  }
+
+  if (!res.ok) {
+    throw new Error(json.error?.message || `OpenAI-compatible HTTP ${res.status}: ${text.slice(0, 240)}`);
+  }
+
+  return json;
+}
+
+type ParsedProjectionPayload = {
+  summary?: string;
+  overallWidth?: number;
+  overallDepth?: number;
+  overallHeight?: number;
+  wallThickness?: number;
+  material?: string;
+  tolerance?: string;
+  entities?: Array<Partial<CadEntity>>;
+  questions?: Array<{
+    question: string;
+    fieldKey: string;
+    inputType: 'number' | 'select' | 'text';
+    unit?: string;
+    suggestedValue?: string;
+    options?: string[];
+  }>;
+};
 
 export async function projectImageTo2DCad(params: {
   imageBuffer: Buffer;
@@ -37,7 +184,6 @@ export async function projectImageTo2DCad(params: {
   summary: string;
   questions: AiQuestion[];
 }> {
-  const ai = getGeminiClient();
   const unit: CadUnit = params.unit || (params.domain === 'floorplan' ? 'cm' : 'mm');
 
   const dimContext = [
@@ -69,111 +215,179 @@ DOMAIN RULES:
 - ALWAYS generate 2 to 4 concise, high-value clarification questions (Q&A) in "questions" for dimensions or tolerances that cannot be measured with 100% certainty from the photo/sketch (e.g., exact overall width, wall thickness, port spacing, mounting hole diameter, door width).
 - All coordinates must be clean positive numbers starting near (0, 0) with zero overlapping junk.`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: params.mimeType,
-            data: params.imageBuffer.toString('base64'),
-          },
+  const userPrompt = `Project this ${params.domain === 'floorplan' ? 'floorplan sketch/image' : 'electronics product/enclosure sketch or photo'} into a precise 2D CAD drawing in ${unit}.\n${dimContext || 'Estimate realistic engineering proportions and ask Q&A questions for exact dimensions.'}`;
+
+  let parsed: ParsedProjectionPayload | null = null;
+  let geminiError: Error | null = null;
+
+  if (isGeminiConfigured()) {
+    try {
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: params.mimeType,
+                data: params.imageBuffer.toString('base64'),
+              },
+            },
+            {
+              text: userPrompt,
+            },
+          ],
         },
-        {
-          text: `Project this ${params.domain === 'floorplan' ? 'floorplan sketch/image' : 'electronics product/enclosure sketch or photo'} into a precise 2D CAD drawing in ${unit}.\n${dimContext || 'Estimate realistic engineering proportions and ask Q&A questions for exact dimensions.'}`,
-        },
-      ],
-    },
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          summary: { type: Type.STRING },
-          overallWidth: { type: Type.NUMBER },
-          overallDepth: { type: Type.NUMBER },
-          overallHeight: { type: Type.NUMBER },
-          wallThickness: { type: Type.NUMBER },
-          material: { type: Type.STRING },
-          tolerance: { type: Type.STRING },
-          entities: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                view: { type: Type.STRING, description: 'top, front, or side' },
-                type: {
-                  type: Type.STRING,
-                  description: 'wall, rect, circle, polyline, door, window, component, cutout, boss, dimension, text',
-                },
-                name: { type: Type.STRING },
-                x: { type: Type.NUMBER },
-                y: { type: Type.NUMBER },
-                width: { type: Type.NUMBER },
-                height: { type: Type.NUMBER },
-                rotation: { type: Type.NUMBER },
-                radius: { type: Type.NUMBER },
-                thickness: { type: Type.NUMBER },
-                componentKey: { type: Type.STRING },
-                text: { type: Type.STRING },
-                subtext: { type: Type.STRING },
-                points: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      x: { type: Type.NUMBER },
-                      y: { type: Type.NUMBER },
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: { type: Type.STRING },
+              overallWidth: { type: Type.NUMBER },
+              overallDepth: { type: Type.NUMBER },
+              overallHeight: { type: Type.NUMBER },
+              wallThickness: { type: Type.NUMBER },
+              material: { type: Type.STRING },
+              tolerance: { type: Type.STRING },
+              entities: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    view: { type: Type.STRING, description: 'top, front, or side' },
+                    type: {
+                      type: Type.STRING,
+                      description: 'wall, rect, circle, polyline, door, window, component, cutout, boss, dimension, text',
+                    },
+                    name: { type: Type.STRING },
+                    x: { type: Type.NUMBER },
+                    y: { type: Type.NUMBER },
+                    width: { type: Type.NUMBER },
+                    height: { type: Type.NUMBER },
+                    rotation: { type: Type.NUMBER },
+                    radius: { type: Type.NUMBER },
+                    thickness: { type: Type.NUMBER },
+                    componentKey: { type: Type.STRING },
+                    text: { type: Type.STRING },
+                    subtext: { type: Type.STRING },
+                    points: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          x: { type: Type.NUMBER },
+                          y: { type: Type.NUMBER },
+                        },
+                      },
                     },
                   },
+                  required: ['view', 'type', 'name', 'x', 'y', 'width', 'height'],
                 },
               },
-              required: ['view', 'type', 'name', 'x', 'y', 'width', 'height'],
-            },
-          },
-          questions: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                question: { type: Type.STRING },
-                fieldKey: { type: Type.STRING },
-                inputType: { type: Type.STRING, description: 'number, select, or text' },
-                unit: { type: Type.STRING },
-                suggestedValue: { type: Type.STRING },
-                options: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    question: { type: Type.STRING },
+                    fieldKey: { type: Type.STRING },
+                    inputType: { type: Type.STRING, description: 'number, select, or text' },
+                    unit: { type: Type.STRING },
+                    suggestedValue: { type: Type.STRING },
+                    options: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                  },
+                  required: ['question', 'fieldKey', 'inputType'],
                 },
               },
-              required: ['question', 'fieldKey', 'inputType'],
             },
+            required: ['summary', 'overallWidth', 'overallDepth', 'overallHeight', 'wallThickness', 'entities', 'questions'],
           },
         },
-        required: ['summary', 'overallWidth', 'overallDepth', 'overallHeight', 'wallThickness', 'entities', 'questions'],
-      },
-    },
-  });
+      });
+      parsed = JSON.parse(response.text || '{}') as ParsedProjectionPayload;
+    } catch (err) {
+      geminiError = err instanceof Error ? err : new Error(String(err));
+      console.warn('[Cadify AI] Gemini vision projection unavailable, checking OpenAI-compatible fallback:', geminiError.message);
+    }
+  } else {
+    geminiError = new Error('GEMINI_API_KEY is not configured.');
+  }
 
-  const parsed = JSON.parse(response.text || '{}') as {
-    summary?: string;
-    overallWidth?: number;
-    overallDepth?: number;
-    overallHeight?: number;
-    wallThickness?: number;
-    material?: string;
-    tolerance?: string;
-    entities?: Array<Partial<CadEntity>>;
-    questions?: Array<{
-      question: string;
-      fieldKey: string;
-      inputType: 'number' | 'select' | 'text';
-      unit?: string;
-      suggestedValue?: string;
-      options?: string[];
-    }>;
-  };
+  if (!parsed) {
+    if (!isOpenAiFallbackConfigured()) {
+      throw geminiError || new Error('No AI provider configured (GEMINI_API_KEY or AI_BASE_URL/AI_SECRET).');
+    }
+
+    const dataUrl = `data:${params.mimeType};base64,${params.imageBuffer.toString('base64')}`;
+    const jsonContract = `Return ONLY a valid JSON object matching this exact schema (no markdown, no extra prose):
+{
+  "summary": string,
+  "overallWidth": number,
+  "overallDepth": number,
+  "overallHeight": number,
+  "wallThickness": number,
+  "material": string,
+  "tolerance": string,
+  "entities": [
+    {
+      "view": "top" | "front" | "side",
+      "type": "wall" | "rect" | "circle" | "polyline" | "door" | "window" | "component" | "cutout" | "boss" | "dimension" | "text",
+      "name": string,
+      "x": number,
+      "y": number,
+      "width": number,
+      "height": number,
+      "rotation": number,
+      "radius": number,
+      "thickness": number,
+      "componentKey": string,
+      "text": string,
+      "subtext": string,
+      "points": [{"x": number, "y": number}]
+    }
+  ],
+  "questions": [
+    {
+      "question": string,
+      "fieldKey": string,
+      "inputType": "number" | "select" | "text",
+      "unit": string,
+      "suggestedValue": string,
+      "options": [string]
+    }
+  ]
+}`;
+
+    const messages = [
+      { role: 'system', content: `${systemInstruction}\n\n${jsonContract}` },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: userPrompt },
+          { type: 'image_url', image_url: { url: dataUrl } },
+        ],
+      },
+    ];
+
+    let oaiRes: OpenAiChatResponse;
+    try {
+      oaiRes = await callOpenAiChatCompletions({
+        messages,
+        response_format: { type: 'json_object' },
+      });
+    } catch {
+      // Retry without response_format for providers that do not support json_object mode
+      oaiRes = await callOpenAiChatCompletions({ messages });
+    }
+
+    const content = oaiRes.choices?.[0]?.message?.content || '{}';
+    parsed = extractJsonObject(content) as ParsedProjectionPayload;
+  }
 
   const layers =
     params.domain === 'floorplan'
@@ -391,67 +605,12 @@ function cloneDoc(doc: CadDocument): CadDocument {
   return JSON.parse(JSON.stringify(doc)) as CadDocument;
 }
 
-export async function runCadAgenticChat(params: {
-  projectName: string;
-  document: CadDocument;
-  userMessage: string;
-  history: Array<{ role: 'user' | 'assistant'; content: string }>;
-  imageAttachment?: { buffer: Buffer; mimeType: string };
-}): Promise<{
-  reply: string;
-  updatedDocument: CadDocument;
-  toolActions: ToolActionSummary[];
-  questions: AiQuestion[];
-}> {
-  const ai = getGeminiClient();
-  const doc = cloneDoc(params.document);
-  const toolActions: ToolActionSummary[] = [];
-  const generatedQuestions: AiQuestion[] = [];
-
-  const compactEntities = doc.entities.slice(0, 80).map((e) => ({
-    id: e.id,
-    view: e.view,
-    type: e.type,
-    name: e.name,
-    x: e.x,
-    y: e.y,
-    w: e.width,
-    h: e.height,
-    rot: e.rotation,
-    key: e.componentKey,
-  }));
-
-  const systemInstruction = `You are Cadify CAD Copilot, an agentic 2D CAD drafting assistant for architectural floorplans and electronics enclosures.
-Project: "${params.projectName}" | Domain: ${doc.domain} | Unit: ${doc.unit} | Active View: ${doc.activeView}
-Overall Dimensions: ${doc.overallDims.width} × ${doc.overallDims.depth} × ${doc.overallDims.height} ${doc.unit} (wall thickness: ${doc.overallDims.wallThickness} ${doc.unit}, material: ${doc.overallDims.material}, tolerance: ${doc.overallDims.tolerance})
-Current Entities (${doc.entities.length} total): ${JSON.stringify(compactEntities)}
-
-RULES:
-- When the user asks to create, add, resize, move, calibrate, or modify CAD geometry (or uploads an image to convert/refine), ALWAYS invoke the provided CAD tools (add_cad_entities, update_cad_entity, set_overall_dimensions, delete_cad_entity, ask_clarification_questions) so the live 2D CAD drawing updates immediately.
-- If dimensions are ambiguous or incomplete, call ask_clarification_questions with specific engineering/architectural Q&A inputs.
-- Respond concisely in the same language the user used (Indonesian or English), summarizing exact measurements and changes applied.`;
-
-  const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
-  for (const h of params.history.slice(-8)) {
-    contents.push({
-      role: h.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: h.content }],
-    });
-  }
-
-  const userParts: Array<Record<string, unknown>> = [];
-  if (params.imageAttachment) {
-    userParts.push({
-      inlineData: {
-        mimeType: params.imageAttachment.mimeType,
-        data: params.imageAttachment.buffer.toString('base64'),
-      },
-    });
-  }
-  userParts.push({ text: params.userMessage });
-  contents.push({ role: 'user', parts: userParts });
-
-  const executeToolCall = (name: string, args: Record<string, unknown>): Record<string, unknown> => {
+function createToolExecutor(
+  doc: CadDocument,
+  toolActions: ToolActionSummary[],
+  generatedQuestions: AiQuestion[]
+) {
+  return (name: string, args: Record<string, unknown>): Record<string, unknown> => {
     if (name === 'set_overall_dimensions') {
       const oldW = doc.overallDims.width || 1;
       const oldD = doc.overallDims.depth || 1;
@@ -577,57 +736,220 @@ RULES:
 
     return { ok: false, error: 'Unknown tool' };
   };
+}
 
-  let currentResponse = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: contents as never,
-    config: {
-      systemInstruction,
-      tools: [{ functionDeclarations: CAD_TOOLS }],
+export async function runCadAgenticChat(params: {
+  projectName: string;
+  document: CadDocument;
+  userMessage: string;
+  history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  imageAttachment?: { buffer: Buffer; mimeType: string };
+}): Promise<{
+  reply: string;
+  updatedDocument: CadDocument;
+  toolActions: ToolActionSummary[];
+  questions: AiQuestion[];
+}> {
+  const compactEntities = params.document.entities.slice(0, 80).map((e) => ({
+    id: e.id,
+    view: e.view,
+    type: e.type,
+    name: e.name,
+    x: e.x,
+    y: e.y,
+    w: e.width,
+    h: e.height,
+    rot: e.rotation,
+    key: e.componentKey,
+  }));
+
+  const systemInstruction = `You are Cadify CAD Copilot, an agentic 2D CAD drafting assistant for architectural floorplans and electronics enclosures.
+Project: "${params.projectName}" | Domain: ${params.document.domain} | Unit: ${params.document.unit} | Active View: ${params.document.activeView}
+Overall Dimensions: ${params.document.overallDims.width} × ${params.document.overallDims.depth} × ${params.document.overallDims.height} ${params.document.unit} (wall thickness: ${params.document.overallDims.wallThickness} ${params.document.unit}, material: ${params.document.overallDims.material}, tolerance: ${params.document.overallDims.tolerance})
+Current Entities (${params.document.entities.length} total): ${JSON.stringify(compactEntities)}
+
+RULES:
+- When the user asks to create, add, resize, move, calibrate, or modify CAD geometry (or uploads an image to convert/refine), ALWAYS invoke the provided CAD tools (add_cad_entities, update_cad_entity, set_overall_dimensions, delete_cad_entity, ask_clarification_questions) so the live 2D CAD drawing updates immediately.
+- If dimensions are ambiguous or incomplete, call ask_clarification_questions with specific engineering/architectural Q&A inputs.
+- Respond concisely in the same language the user used (Indonesian or English), summarizing exact measurements and changes applied.`;
+
+  let geminiError: Error | null = null;
+
+  if (isGeminiConfigured()) {
+    const doc = cloneDoc(params.document);
+    const toolActions: ToolActionSummary[] = [];
+    const generatedQuestions: AiQuestion[] = [];
+    const executeToolCall = createToolExecutor(doc, toolActions, generatedQuestions);
+
+    try {
+      const ai = getGeminiClient();
+      const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
+      for (const h of params.history.slice(-8)) {
+        contents.push({
+          role: h.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: h.content }],
+        });
+      }
+
+      const userParts: Array<Record<string, unknown>> = [];
+      if (params.imageAttachment) {
+        userParts.push({
+          inlineData: {
+            mimeType: params.imageAttachment.mimeType,
+            data: params.imageAttachment.buffer.toString('base64'),
+          },
+        });
+      }
+      userParts.push({ text: params.userMessage });
+      contents.push({ role: 'user', parts: userParts });
+
+      let currentResponse = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: contents as never,
+        config: {
+          systemInstruction,
+          tools: [{ functionDeclarations: CAD_TOOLS }],
+        },
+      });
+
+      for (let turn = 0; turn < 3; turn++) {
+        const calls = currentResponse.functionCalls;
+        if (!calls || calls.length === 0) break;
+
+        const modelContent = currentResponse.candidates?.[0]?.content;
+        if (modelContent) {
+          contents.push(modelContent as never);
+        }
+
+        const fnResponseParts = calls.map((call) => {
+          const result = executeToolCall(
+            call.name || '',
+            (call.args as Record<string, unknown>) || {}
+          );
+          return {
+            functionResponse: {
+              id: call.id,
+              name: call.name,
+              response: result,
+            },
+          };
+        });
+
+        contents.push({
+          role: 'user',
+          parts: fnResponseParts as never,
+        });
+
+        currentResponse = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: contents as never,
+          config: {
+            systemInstruction,
+            tools: [{ functionDeclarations: CAD_TOOLS }],
+          },
+        });
+      }
+
+      return {
+        reply: currentResponse.text || 'Perubahan CAD telah diterapkan pada kanvas.',
+        updatedDocument: doc,
+        toolActions,
+        questions: generatedQuestions,
+      };
+    } catch (err) {
+      geminiError = err instanceof Error ? err : new Error(String(err));
+      console.warn('[Cadify AI] Gemini chat unavailable, checking OpenAI-compatible fallback:', geminiError.message);
+    }
+  } else {
+    geminiError = new Error('GEMINI_API_KEY is not configured.');
+  }
+
+  if (!isOpenAiFallbackConfigured()) {
+    throw geminiError || new Error('No AI provider configured (GEMINI_API_KEY or AI_BASE_URL/AI_SECRET).');
+  }
+
+  // OpenAI-compatible fallback execution
+  const doc = cloneDoc(params.document);
+  const toolActions: ToolActionSummary[] = [];
+  const generatedQuestions: AiQuestion[] = [];
+  const executeToolCall = createToolExecutor(doc, toolActions, generatedQuestions);
+
+  const openAiTools = CAD_TOOLS.map((fn) => ({
+    type: 'function',
+    function: {
+      name: fn.name,
+      description: fn.description,
+      parameters: convertGeminiSchemaToJsonSchema(fn.parameters),
     },
+  }));
+
+  const messages: Array<Record<string, unknown>> = [
+    { role: 'system', content: systemInstruction },
+    ...params.history.slice(-8).map((h) => ({
+      role: h.role === 'assistant' ? 'assistant' : 'user',
+      content: h.content,
+    })),
+  ];
+
+  if (params.imageAttachment) {
+    messages.push({
+      role: 'user',
+      content: [
+        { type: 'text', text: params.userMessage },
+        {
+          type: 'image_url',
+          image_url: {
+            url: `data:${params.imageAttachment.mimeType};base64,${params.imageAttachment.buffer.toString('base64')}`,
+          },
+        },
+      ],
+    });
+  } else {
+    messages.push({ role: 'user', content: params.userMessage });
+  }
+
+  let currentResponse = await callOpenAiChatCompletions({
+    messages,
+    tools: openAiTools,
+    tool_choice: 'auto',
   });
 
-  // Up to 3 tool-execution turns
   for (let turn = 0; turn < 3; turn++) {
-    const calls = currentResponse.functionCalls;
-    if (!calls || calls.length === 0) break;
+    const msg = currentResponse.choices?.[0]?.message;
+    const toolCalls = msg?.tool_calls;
+    if (!toolCalls || toolCalls.length === 0) break;
 
-    const modelContent = currentResponse.candidates?.[0]?.content;
-    if (modelContent) {
-      contents.push(modelContent as never);
+    messages.push({
+      role: 'assistant',
+      content: msg.content ?? null,
+      tool_calls: toolCalls,
+    });
+
+    for (const tc of toolCalls) {
+      let args: Record<string, unknown> = {};
+      try {
+        args = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>;
+      } catch {
+        args = {};
+      }
+      const result = executeToolCall(tc.function.name, args);
+      messages.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        content: JSON.stringify(result),
+      });
     }
 
-    const fnResponseParts = calls.map((call) => {
-      const result = executeToolCall(
-        call.name || '',
-        (call.args as Record<string, unknown>) || {}
-      );
-      return {
-        functionResponse: {
-          id: call.id,
-          name: call.name,
-          response: result,
-        },
-      };
-    });
-
-    contents.push({
-      role: 'user',
-      parts: fnResponseParts as never,
-    });
-
-    currentResponse = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: contents as never,
-      config: {
-        systemInstruction,
-        tools: [{ functionDeclarations: CAD_TOOLS }],
-      },
+    currentResponse = await callOpenAiChatCompletions({
+      messages,
+      tools: openAiTools,
+      tool_choice: 'auto',
     });
   }
 
+  const finalText = currentResponse.choices?.[0]?.message?.content;
   return {
-    reply: currentResponse.text || 'Perubahan CAD telah diterapkan pada kanvas.',
+    reply: finalText || 'Perubahan CAD telah diterapkan pada kanvas.',
     updatedDocument: doc,
     toolActions,
     questions: generatedQuestions,
